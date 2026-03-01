@@ -1,0 +1,73 @@
+name: Update Formula
+
+on:
+  repository_dispatch:
+    types: [update-formula]
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract tag
+        id: tag
+        run: |
+          TAG="${{ github.event.client_payload.tag }}"
+          echo "tag=$TAG" >> $GITHUB_OUTPUT
+          echo "version=${TAG#v}" >> $GITHUB_OUTPUT
+
+      - name: Download SHA256SUMS
+        run: |
+          curl -fsSL \
+            "https://github.com/kimberlitedb/kimberlite/releases/download/${{ steps.tag.outputs.tag }}/SHA256SUMS" \
+            -o SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Parse checksums
+        id: sums
+        run: |
+          get_sha() { grep "$1" SHA256SUMS | awk '{print $1}'; }
+          echo "macos_arm64=$(get_sha kimberlite-macos-aarch64.zip)" >> $GITHUB_OUTPUT
+          echo "macos_x86_64=$(get_sha kimberlite-macos-x86_64.zip)" >> $GITHUB_OUTPUT
+          echo "linux_arm64=$(get_sha kimberlite-linux-aarch64.zip)" >> $GITHUB_OUTPUT
+          echo "linux_x86_64=$(get_sha kimberlite-linux-x86_64.zip)" >> $GITHUB_OUTPUT
+
+      - name: Update formula
+        run: |
+          VERSION="${{ steps.tag.outputs.version }}"
+          sed -i "s/version \".*\"/version \"$VERSION\"/" Formula/kimberlite.rb
+
+          # Update SHA256s using awk to replace the sha256 after the matching url line
+          python3 - <<'PYEOF'
+          import re, os
+
+          sums = {
+              "macos-aarch64": os.environ["MACOS_ARM64"],
+              "macos-x86_64":  os.environ["MACOS_X86_64"],
+              "linux-aarch64": os.environ["LINUX_ARM64"],
+              "linux-x86_64":  os.environ["LINUX_X86_64"],
+          }
+
+          formula = open("Formula/kimberlite.rb").read()
+          for artifact, sha in sums.items():
+              formula = re.sub(
+                  rf'(url ".*{re.escape(artifact)}\.zip")\n(\s+sha256 ")[0-9a-f]+"',
+                  rf'\1\n\g<2>{sha}"',
+                  formula
+              )
+          open("Formula/kimberlite.rb", "w").write(formula)
+          PYEOF
+        env:
+          MACOS_ARM64: ${{ steps.sums.outputs.macos_arm64 }}
+          MACOS_X86_64: ${{ steps.sums.outputs.macos_x86_64 }}
+          LINUX_ARM64: ${{ steps.sums.outputs.linux_arm64 }}
+          LINUX_X86_64: ${{ steps.sums.outputs.linux_x86_64 }}
+
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Formula/kimberlite.rb
+          git commit -m "Update kimberlite to ${{ steps.tag.outputs.tag }}"
+          git push
